@@ -43,14 +43,6 @@ struct PracticeMenuView: View {
     }
 }
 
-/// Кейс ещё не собран — пока пустой экран под будущую работу.
-struct CardIssueView: View {
-    var body: some View {
-        Color.black
-            .ignoresSafeArea()
-    }
-}
-
 #Preview {
     PracticeMenuView()
 }

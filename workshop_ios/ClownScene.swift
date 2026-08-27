@@ -1,222 +1,328 @@
-import CoreMotion
+//
+//  ClownScene.swift
+//  workshop_ios
+//
+
 import SpriteKit
 import UIKit
+import CoreMotion
 
-/// Физическая песочница: клоуны падают сверху, сталкиваются и накапливаются внизу.
+/// Эмодзи отрисовывается в текстуру один раз на символ и переиспользуется
+/// всеми телами. Холст обрезан по прямоугольнику непрозрачных пикселей,
+/// поэтому размер текстуры равен видимой части символа — от неё считается
+/// и спрайт, и круг.
+enum EmojiTexture {
+
+    struct Rendered {
+        let texture: SKTexture
+        /// Сторона квадрата видимой части в пикселях текстуры.
+        let visibleSide: CGFloat
+    }
+
+    private static var cache: [String: Rendered] = [:]
+
+    static func rendered(_ symbol: String) -> Rendered {
+        if let cached = cache[symbol] { return cached }
+        let texture = render(symbol)
+        let result = Rendered(
+            texture: texture,
+            visibleSide: max(texture.size().width, texture.size().height)
+        )
+        cache[symbol] = result
+        return result
+    }
+
+    private static func render(_ symbol: String) -> SKTexture {
+        let canvas = 384
+        let font = UIFont.systemFont(ofSize: 240)
+        let string = NSAttributedString(string: symbol, attributes: [.font: font])
+
+        guard let context = CGContext(
+            data: nil,
+            width: canvas,
+            height: canvas,
+            bitsPerComponent: 8,
+            bytesPerRow: canvas * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return SKTexture()
+        }
+
+        // Переворачиваем в координаты UIKit, чтобы рисовать текст.
+        context.translateBy(x: 0, y: CGFloat(canvas))
+        context.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(context)
+        let bounds = string.size()
+        string.draw(at: CGPoint(
+            x: (CGFloat(canvas) - bounds.width) / 2,
+            y: (CGFloat(canvas) - bounds.height) / 2
+        ))
+        UIGraphicsPopContext()
+
+        guard let image = context.makeImage(), let raw = context.data else { return SKTexture() }
+
+        // Ищем прямоугольник непрозрачных пикселей — это видимая часть символа.
+        let pixels = raw.bindMemory(to: UInt8.self, capacity: canvas * canvas * 4)
+        var minX = canvas, minY = canvas, maxX = -1, maxY = -1
+        for y in 0..<canvas {
+            for x in 0..<canvas where pixels[(y * canvas + x) * 4 + 3] > 10 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return SKTexture(cgImage: image) }
+
+        let visible = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        guard let cropped = image.cropping(to: visible) else { return SKTexture(cgImage: image) }
+        return SKTexture(cgImage: cropped)
+    }
+}
+
 final class ClownScene: SKScene, SKPhysicsContactDelegate {
 
-    private static let clownCategory: UInt32 = 0x1 << 0
-    private static let wallCategory: UInt32 = 0x1 << 1
-
-    private let popHaptic = UIImpactFeedbackGenerator(style: .light)
-    private let wallHaptic = UIImpactFeedbackGenerator(style: .soft)
-    private var lastWallHaptic: TimeInterval = 0
-
     private let maxBodies = 90
-    private var clowns: [SKNode] = []
-    private var emoji = "🤡"
-    private lazy var clownTexture: SKTexture = ClownScene.makeTexture(for: emoji)
-    private lazy var puffTexture: SKTexture = ClownScene.makePuffTexture()
-    private let motionManager = CMMotionManager()
-    private var fingerNode: SKNode?
+    private let bodyName = "clown"
+    private let refillKey = "refill"
 
-    /// Доля текстуры, занятая видимым лицом эмодзи. Остальное — прозрачные поля.
-    private static let faceRatio: CGFloat = 0.70
+    /// Символ тел песочницы и его отрисованная текстура.
+    private var symbol = "\u{1F921}"
+    private lazy var current = EmojiTexture.rendered(symbol)
+
+    /// Сила тяжести и направление «вниз по экрану» — запасной вариант,
+    /// если наклон устройства прочитать неоткуда.
+    private let gravityStrength: CGFloat = 9.8
+    private let screenDown = CGVector(dx: 0, dy: -1)
+
+    private let motionManager = CMMotionManager()
+
+    private let wallCategory: UInt32 = 1 << 0
+    private let clownCategory: UInt32 = 1 << 1
+    private let fingerCategory: UInt32 = 1 << 2
+
+    /// Щелчок при лопании и заметно более слабый отклик на удар о стенку.
+    private let popHaptics = UIImpactFeedbackGenerator(style: .rigid)
+    private let wallHaptics = UIImpactFeedbackGenerator(style: .soft)
+    private let wallHapticIntensity: CGFloat = 0.35
+    /// Удары идут пачками: отклик не чаще этого интервала и только
+    /// если удар достаточно сильный.
+    private let wallHapticInterval: CFTimeInterval = 0.06
+    private let wallHapticImpulse: CGFloat = 26
+    private var lastWallHaptic: CFTimeInterval = 0
+
+    /// Невидимое тело, расталкивающее кучу под ведомым пальцем.
+    private let fingerRadius: CGFloat = 45
+    private let dragThreshold: CGFloat = 10
+    private var fingerNode: SKNode?
+    private var trackedTouch: UITouch?
+    private var touchOrigin: CGPoint = .zero
+    private var isDragging = false
+
+    private var clowns: [SKSpriteNode] {
+        children.compactMap { $0 as? SKSpriteNode }.filter { $0.name == bodyName }
+    }
+
+    override init(size: CGSize) {
+        super.init(size: size)
+        scaleMode = .resizeFill
+        backgroundColor = .black
+        anchorPoint = .zero
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        scaleMode = .resizeFill
+        backgroundColor = .black
+        anchorPoint = .zero
+    }
 
     override func didMove(to view: SKView) {
-        isUserInteractionEnabled = true
-        backgroundColor = .black
-        physicsWorld.gravity = CGVector(dx: 0, dy: -9.8)
+        physicsWorld.gravity = CGVector(
+            dx: screenDown.dx * gravityStrength,
+            dy: screenDown.dy * gravityStrength
+        )
         physicsWorld.contactDelegate = self
-        popHaptic.prepare()
-        wallHaptic.prepare()
+        popHaptics.prepare()
+        wallHaptics.prepare()
+        startMotionUpdates()
         rebuildWalls()
-        startTrackingTilt()
     }
 
     override func willMove(from view: SKView) {
+        motionManager.stopDeviceMotionUpdates()
         motionManager.stopAccelerometerUpdates()
     }
 
-    /// Гравитация идёт за реальным наклоном устройства.
-    /// В симуляторе акселерометра нет — тогда остаётся обычное «вниз по экрану».
-    private func startTrackingTilt() {
-        guard motionManager.isAccelerometerAvailable else { return }
-        motionManager.accelerometerUpdateInterval = 1.0 / 60.0
-        motionManager.startAccelerometerUpdates(to: .main) { [weak self] data, _ in
-            guard let self, let acceleration = data?.acceleration else { return }
-            self.physicsWorld.gravity = CGVector(dx: acceleration.x * 9.8,
-                                                 dy: acceleration.y * 9.8)
-        }
-    }
-
     override func didChangeSize(_ oldSize: CGSize) {
+        super.didChangeSize(oldSize)
         rebuildWalls()
     }
 
-    /// Замкнутая коробка со всех четырёх сторон. Верх тоже закрыт: клоуны рождаются
-    /// внутри сцены, а при наклоне телефона открытый верх стал бы дырой,
-    /// через которую высыпается вся куча.
+    // MARK: - Наклон устройства
+
+    private func startMotionUpdates() {
+        motionManager.deviceMotionUpdateInterval = 1.0 / 60
+        motionManager.accelerometerUpdateInterval = 1.0 / 60
+
+        if motionManager.isDeviceMotionAvailable {
+            motionManager.startDeviceMotionUpdates()
+        } else if motionManager.isAccelerometerAvailable {
+            motionManager.startAccelerometerUpdates()
+        }
+        // Если ни того, ни другого нет, гравитация остаётся вниз по экрану.
+    }
+
+    /// Направление силы тяжести в осях устройства. Интерфейс закреплён
+    /// в портрете, поэтому оси устройства совпадают с осями сцены:
+    /// x вправо, y вверх. Возвращает nil, если наклон прочитать нечем.
+    private func tiltDirection() -> CGVector? {
+        if let gravity = motionManager.deviceMotion?.gravity {
+            return CGVector(dx: gravity.x, dy: gravity.y)
+        }
+        if let acceleration = motionManager.accelerometerData?.acceleration {
+            return CGVector(dx: acceleration.x, dy: acceleration.y)
+        }
+        return nil
+    }
+
+    private func updateGravity() {
+        let direction = tiltDirection() ?? screenDown
+        let target = CGVector(
+            dx: direction.dx * gravityStrength,
+            dy: direction.dy * gravityStrength
+        )
+        // Сглаживаем, чтобы дрожание руки не дёргало кучу.
+        let current = physicsWorld.gravity
+        let smoothing: CGFloat = 0.2
+        physicsWorld.gravity = CGVector(
+            dx: current.dx + (target.dx - current.dx) * smoothing,
+            dy: current.dy + (target.dy - current.dy) * smoothing
+        )
+    }
+
+    /// Замкнутые стенки со всех четырёх сторон, включая верх.
     private func rebuildWalls() {
         guard size.width > 0, size.height > 0 else { return }
         let walls = SKPhysicsBody(edgeLoopFrom: CGRect(origin: .zero, size: size))
-        walls.friction = 0.4
-        walls.restitution = 0.1
-        walls.categoryBitMask = ClownScene.wallCategory
+        walls.friction = 0.3
+        walls.restitution = 0.05
+        walls.categoryBitMask = wallCategory
         physicsBody = walls
     }
 
-    // MARK: - Кнопки
+    // MARK: - Тела
 
-    func spawn(count: Int = 2) {
-        guard size.width > 0 else { return }
+    func spawn(_ count: Int = 1) {
         for _ in 0..<count {
-            // На пределе освобождаем место: самый старый исчезает, новый падает
-            // сверху. Так количество держится, но нажатие всегда даёт отклик.
-            // Лопается случайный, а не самый старый: старый лежит на дне кучи,
-            // и облачко под завалом не видно — а нажатие должно давать отклик.
-            if clowns.count >= maxBodies {
-                pop(clowns.remove(at: Int.random(in: 0..<clowns.count)))
+            if clowns.count >= maxBodies, let victim = clowns.randomElement() {
+                pop(victim)
             }
-            // Видимый диаметр лица. Снят с эталонного видео: там непрерывный ряд
-            // размеров (замеры: 28, 30, 35, 37, 45, 45, 54, 54, 68, 72 pt),
-            // а не две ступени.
-            let face: CGFloat = .random(in: 28...72)
-
-            // Спрайт крупнее лица: у эмодзи на холсте есть прозрачные поля.
-            let side = face / ClownScene.faceRatio
-
-            let clown = SKSpriteNode(texture: clownTexture,
-                                     size: CGSize(width: side, height: side))
-            clown.position = CGPoint(x: .random(in: side...(size.width - side)),
-                                     y: size.height - side)
-            clown.zRotation = .random(in: 0...(.pi * 2))
-
-            // Круг по видимому лицу, а не по спрайту, иначе клоуны
-            // сталкиваются прозрачными полями и висят с зазорами.
-            let body = SKPhysicsBody(circleOfRadius: face * 0.5)
-            body.restitution = 0.2
-            body.friction = 0.4
-            body.linearDamping = 0.1
-            body.angularDamping = 0.1
-            body.allowsRotation = true
-            // Под давлением кучи тела продавливаются сквозь тонкую стенку.
-            body.usesPreciseCollisionDetection = true
-            body.categoryBitMask = ClownScene.clownCategory
-            body.contactTestBitMask = ClownScene.wallCategory
-            clown.physicsBody = body
-
-            addChild(clown)
-            clowns.append(clown)
+            addClown()
         }
     }
 
-    /// Кто всё же продавился сквозь стенку — вправляется обратно в ближайшую
-    /// точку внутри сцены. Возвращать наверх нельзя: тело пролетает через весь
-    /// экран и читается как самопроизвольно заспавнившееся.
-    override func update(_ currentTime: TimeInterval) {
+    func reset() {
+        removeAction(forKey: refillKey)
+        for node in clowns { node.removeFromParent() }
+    }
+
+    /// Новый символ — новые тела. Подменять текстуру у существующих нельзя:
+    /// получилась бы мгновенная подстановка одного символа другим, поэтому
+    /// куча убирается и набирается заново, столько же тел.
+    func changeSymbol(to newSymbol: String) {
+        symbol = newSymbol
+        current = EmojiTexture.rendered(newSymbol)
+
+        let previous = clowns.count
+        reset()
+        guard previous > 0 else { return }
+        run(
+            .repeat(
+                .sequence([
+                    .run { [weak self] in self?.addClown() },
+                    .wait(forDuration: 0.045)
+                ]),
+                count: previous
+            ),
+            withKey: refillKey
+        )
+    }
+
+    private func addClown() {
         guard size.width > 0, size.height > 0 else { return }
-        let inset: CGFloat = 60
 
-        for clown in clowns {
-            let position = clown.position
-            let escaped = position.x < 0 || position.x > size.width
-                || position.y < 0 || position.y > size.height
-            guard escaped else { continue }
+        // Непрерывный разброс видимого диаметра.
+        let diameter = CGFloat.random(in: 28...72)
+        let texture = current.texture
+        let scale = diameter / current.visibleSide
 
-            clown.position = CGPoint(
-                x: min(max(position.x, inset), max(inset, size.width - inset)),
-                y: min(max(position.y, inset), max(inset, size.height - inset))
-            )
-            clown.physicsBody?.velocity = .zero
-            clown.physicsBody?.angularVelocity = 0
-        }
+        let node = SKSpriteNode(texture: texture)
+        node.name = bodyName
+        node.size = CGSize(
+            width: texture.size().width * scale,
+            height: texture.size().height * scale
+        )
+
+        let radius = diameter / 2
+        // Новые тела появляются внутри сцены, чуть ниже верхнего края.
+        node.position = CGPoint(
+            x: CGFloat.random(in: (radius + 2)...(size.width - radius - 2)),
+            y: size.height - radius - CGFloat.random(in: 4...28)
+        )
+        node.zRotation = CGFloat.random(in: 0...(.pi * 2))
+
+        let body = SKPhysicsBody(circleOfRadius: radius)
+        body.restitution = 0.12
+        body.friction = 0.45
+        body.linearDamping = 0.12
+        body.angularDamping = 0.2
+        body.allowsRotation = true
+        body.usesPreciseCollisionDetection = true
+        body.categoryBitMask = clownCategory
+        // Отклик нужен только на удары о стенку, поэтому о них и сообщаем.
+        body.contactTestBitMask = wallCategory
+        body.velocity = CGVector(dx: CGFloat.random(in: -40...40), dy: -CGFloat.random(in: 0...60))
+        body.angularVelocity = CGFloat.random(in: -3...3)
+        node.physicsBody = body
+
+        addChild(node)
     }
 
-    // MARK: - Палец
+    // MARK: - Лопание
 
-    /// Два разных жеста: тап лопает клоуна, ведение — расталкивает массу.
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let point = touches.first?.location(in: self) else { return }
-        popClown(at: point)
+    func pop(_ node: SKSpriteNode) {
+        guard node.parent != nil, node.name == bodyName else { return }
+        node.name = nil
+        node.physicsBody = nil
 
-        // Невидимое неподвижное тело едет за пальцем и раздвигает клоунов.
-        let finger = SKNode()
-        finger.position = point
-        let body = SKPhysicsBody(circleOfRadius: 45)
-        body.isDynamic = false
-        finger.physicsBody = body
-        addChild(finger)
-        fingerNode = finger
-    }
+        popHaptics.impactOccurred()
+        popHaptics.prepare()
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let point = touches.first?.location(in: self) else { return }
-        // При ведении не лопаем: клоуны только расступаются.
-        fingerNode?.position = point
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        releaseFinger()
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        releaseFinger()
-    }
-
-    private func releaseFinger() {
-        fingerNode?.removeFromParent()
-        fingerNode = nil
-    }
-
-    /// Лопает клоуна под пальцем. Попадание считается по видимому лицу,
-    /// а не по прямоугольнику спрайта: у эмодзи прозрачные поля, и по ним
-    /// клоун лопался бы от тапа по пустому месту рядом.
-    private func popClown(at point: CGPoint) {
-        // lastIndex — верхний из наложившихся: он же нарисован поверх остальных.
-        guard let index = clowns.lastIndex(where: { node in
-            guard let sprite = node as? SKSpriteNode else { return false }
-            let radius = sprite.size.width * ClownScene.faceRatio / 2
-            return hypot(point.x - sprite.position.x,
-                         point.y - sprite.position.y) <= radius
-        }) else { return }
-
-        pop(clowns.remove(at: index))
-    }
-
-    /// Клоун лопается: сам чуть раздувается и гаснет, вокруг разлетается
-    /// облачко частиц. Живёт около 0.2 секунды — как в оригинале.
-    /// Один эффект на всё: и на вытеснение по пределу, и на тап по клоуну.
-    func pop(_ clown: SKNode) {
-        popHaptic.impactOccurred(intensity: 0.7)
-        popHaptic.prepare()
-        let center = clown.position
-        let scale = clown.xScale
-
-        clown.physicsBody = nil
-        clown.run(.sequence([
+        let center = node.position
+        node.run(.sequence([
             .group([
-                .scale(to: scale * 1.3, duration: 0.07),
+                .scale(by: 1.3, duration: 0.14),
                 .fadeOut(withDuration: 0.14)
             ]),
             .removeFromParent()
         ]))
 
         for index in 0..<8 {
-            let angle = (CGFloat(index) / 8) * .pi * 2
-            let puff = SKSpriteNode(texture: puffTexture,
-                                    size: CGSize(width: 12, height: 12))
-            puff.position = center
-            puff.alpha = 0.85
-            addChild(puff)
-
-            let distance: CGFloat = .random(in: 26...44)
-            let target = CGPoint(x: center.x + cos(angle) * distance,
-                                 y: center.y + sin(angle) * distance)
-            puff.run(.sequence([
+            let angle = CGFloat(index) / 8 * .pi * 2
+            let distance = CGFloat.random(in: 26...44)
+            let spark = SKShapeNode(circleOfRadius: 6)
+            spark.fillColor = SKColor(white: 1.0, alpha: 0.92)
+            spark.strokeColor = .clear
+            spark.position = center
+            spark.zPosition = 10
+            addChild(spark)
+            spark.run(.sequence([
                 .group([
-                    .move(to: target, duration: 0.22),
-                    .scale(to: 0.2, duration: 0.22),
+                    .move(by: CGVector(dx: cos(angle) * distance, dy: sin(angle) * distance),
+                          duration: 0.22),
+                    .scale(to: 0.1, duration: 0.22),
                     .fadeOut(withDuration: 0.22)
                 ]),
                 .removeFromParent()
@@ -224,64 +330,125 @@ final class ClownScene: SKScene, SKPhysicsContactDelegate {
         }
     }
 
-    /// Смена эмодзи: уже заспавненные убираются, куча набирается заново.
-    /// Подменять текстуру на месте нельзя — получается мгновенная подстановка
-    /// одного символа другим, без ощущения, что песочница началась заново.
-    func setEmoji(_ newEmoji: String) {
-        guard newEmoji != emoji else { return }
-        emoji = newEmoji
-        clownTexture = ClownScene.makeTexture(for: newEmoji)
-        reset()
-    }
+    // MARK: - Удары о стенку
 
-    func reset() {
-        clowns.forEach { $0.removeFromParent() }
-        clowns.removeAll()
-    }
-
-
-    // MARK: - Тактильный отклик
-
-    /// Удары о стенку идут пачками, поэтому пропускаем слабые и ограничиваем
-    /// частоту — иначе при потоке из Spawn телефон уходит в сплошную дрожь.
     func didBegin(_ contact: SKPhysicsContact) {
-        let hitWall = contact.bodyA.categoryBitMask == ClownScene.wallCategory
-            || contact.bodyB.categoryBitMask == ClownScene.wallCategory
-        guard hitWall, contact.collisionImpulse > 8 else { return }
+        let touchedWall = contact.bodyA.categoryBitMask & wallCategory != 0
+            || contact.bodyB.categoryBitMask & wallCategory != 0
+        guard touchedWall, contact.collisionImpulse >= wallHapticImpulse else { return }
 
         let now = CACurrentMediaTime()
-        guard now - lastWallHaptic > 0.06 else { return }
+        guard now - lastWallHaptic >= wallHapticInterval else { return }
         lastWallHaptic = now
 
-        wallHaptic.impactOccurred(intensity: 0.35)
-        wallHaptic.prepare()
+        wallHaptics.impactOccurred(intensity: wallHapticIntensity)
+        wallHaptics.prepare()
     }
 
-    // MARK: - Текстура
+    // MARK: - Жесты
 
-    /// Эмодзи рисуется один раз в текстуру — так все клоуны идут одним проходом отрисовки.
-    private static func makeTexture(for emoji: String) -> SKTexture {
-        let side: CGFloat = 128
-        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
-            let text = emoji as NSString
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: side * 0.82)
-            ]
-            let textSize = text.size(withAttributes: attributes)
-            text.draw(at: CGPoint(x: (side - textSize.width) / 2,
-                                  y: (side - textSize.height) / 2),
-                      withAttributes: attributes)
+    /// Попадание считаем по видимому лицу: центр и радиус круга.
+    /// Из наложившихся берём верхний — он позже всех в списке детей.
+    private func topmostClown(at point: CGPoint) -> SKSpriteNode? {
+        clowns.last { node in
+            let radius = max(node.size.width, node.size.height) / 2
+            return hypot(point.x - node.position.x, point.y - node.position.y) <= radius
         }
-        return SKTexture(image: image)
     }
 
-    /// Мягкий светлый кружок — частица облачка.
-    private static func makePuffTexture() -> SKTexture {
-        let side: CGFloat = 32
-        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { context in
-            UIColor(white: 0.96, alpha: 1).setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: side, height: side))
+    private func addFinger(at point: CGPoint) {
+        removeFinger()
+        let node = SKNode()
+        node.position = point
+        let body = SKPhysicsBody(circleOfRadius: fingerRadius)
+        body.isDynamic = false
+        body.friction = 0.2
+        body.restitution = 0
+        // Своя категория, иначе палец сойдёт за стенку и даст ложный отклик.
+        body.categoryBitMask = fingerCategory
+        node.physicsBody = body
+        addChild(node)
+        fingerNode = node
+    }
+
+    private func removeFinger() {
+        guard let node = fingerNode else { return }
+        // Будим соседей, чтобы масса сомкнулась обратно.
+        for clown in clowns where hypot(
+            clown.position.x - node.position.x,
+            clown.position.y - node.position.y
+        ) < fingerRadius * 3 {
+            clown.physicsBody?.isResting = false
         }
-        return SKTexture(image: image)
+        node.removeFromParent()
+        fingerNode = nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard trackedTouch == nil, let touch = touches.first else { return }
+        trackedTouch = touch
+        touchOrigin = touch.location(in: self)
+        isDragging = false
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = trackedTouch, touches.contains(touch) else { return }
+        let point = touch.location(in: self)
+        if !isDragging,
+           hypot(point.x - touchOrigin.x, point.y - touchOrigin.y) > dragThreshold {
+            isDragging = true
+            addFinger(at: touchOrigin)
+        }
+        if isDragging {
+            fingerNode?.position = point
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = trackedTouch, touches.contains(touch) else { return }
+        if isDragging {
+            removeFinger()
+        } else if let target = topmostClown(at: touch.location(in: self)) {
+            pop(target)
+        }
+        trackedTouch = nil
+        isDragging = false
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = trackedTouch, touches.contains(touch) else { return }
+        removeFinger()
+        trackedTouch = nil
+        isDragging = false
+    }
+
+    // MARK: - Кадр
+
+    override func update(_ currentTime: TimeInterval) {
+        updateGravity()
+
+        guard size.width > 0, size.height > 0 else { return }
+
+        // Тех, кто всё же оказался за границами, вправляем обратно на месте.
+        for node in clowns {
+            let radius = max(node.size.width, node.size.height) / 2
+            var position = node.position
+            let minX = radius, maxX = size.width - radius
+            let minY = radius, maxY = size.height - radius
+            guard maxX > minX, maxY > minY else { continue }
+
+            var corrected = false
+            if position.x < minX { position.x = minX; corrected = true }
+            if position.x > maxX { position.x = maxX; corrected = true }
+            if position.y < minY { position.y = minY; corrected = true }
+            if position.y > maxY { position.y = maxY; corrected = true }
+
+            if corrected {
+                node.position = position
+                if let body = node.physicsBody {
+                    body.velocity = CGVector(dx: body.velocity.dx * 0.2, dy: body.velocity.dy * 0.2)
+                }
+            }
+        }
     }
 }
